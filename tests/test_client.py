@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 
 import pytest
 
@@ -277,6 +278,126 @@ def test_async_get_group_falls_back_to_single_keys_when_request_fails(
     assert single_requests == ["Pow", "Mod"]
 
 
+def test_async_get_skips_failing_single_key(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = make_client()
+
+    async def get_single(key: str) -> dict[str, object]:
+        if key == "WdSpd":
+            raise GreeVersatiClientError("device rejected WdSpd")
+        return {key: 1}
+
+    monkeypatch.setattr(client, "_async_get_single", get_single)
+
+    with caplog.at_level(logging.WARNING):
+        result = asyncio.run(client.async_get(["SetTem", "WdSpd", "Air"]))
+
+    assert result == {"SetTem": 1, "Air": 1}
+    assert "Skipping key WdSpd: device rejected WdSpd" in caplog.text
+
+
+def test_async_get_skips_failing_key_after_group_request_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = make_client()
+
+    async def get_parameters(
+        keys: list[str],
+        *,
+        batch: bool = False,
+    ) -> dict[str, object]:
+        assert batch
+        raise GreeVersatiClientError("group timed out")
+
+    async def get_single(key: str) -> dict[str, object]:
+        if key == "Mod":
+            raise GreeVersatiClientError("device rejected Mod")
+        return {key: 1}
+
+    monkeypatch.setattr(client, "_async_get_parameters", get_parameters)
+    monkeypatch.setattr(client, "_async_get_single", get_single)
+
+    with caplog.at_level(logging.WARNING):
+        result = asyncio.run(client.async_get(["Pow", "Mod"]))
+
+    assert result == {"Pow": 1}
+    assert "Skipping key Mod: device rejected Mod" in caplog.text
+
+
+def test_async_get_group_skips_failing_key_when_group_is_partial(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from custom_components.gree_versati_extended.constants import TEMPERATURE_SENSORS
+
+    _, hi_key, lo_key = TEMPERATURE_SENSORS[0]
+    client = make_client()
+
+    async def get_parameters(
+        keys: list[str],
+        *,
+        batch: bool = False,
+    ) -> dict[str, object]:
+        assert batch
+        return {hi_key: 123}
+
+    async def get_single(key: str) -> dict[str, object]:
+        assert key == lo_key
+        raise GreeVersatiClientError("device rejected low byte")
+
+    monkeypatch.setattr(client, "_async_get_parameters", get_parameters)
+    monkeypatch.setattr(client, "_async_get_single", get_single)
+
+    with caplog.at_level(logging.WARNING):
+        result = asyncio.run(client._async_get_group_with_fallback([hi_key, lo_key]))
+
+    assert result == {hi_key: 123}
+    assert f"Skipping key {lo_key}: device rejected low byte" in caplog.text
+
+
+def test_async_get_fails_when_all_single_keys_fail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = make_client()
+
+    async def get_single(key: str) -> dict[str, object]:
+        raise GreeVersatiClientError(f"device rejected {key}")
+
+    monkeypatch.setattr(client, "_async_get_single", get_single)
+
+    with pytest.raises(GreeVersatiClientError, match="no usable parameters"):
+        asyncio.run(client.async_get(["SetTem", "WdSpd"]))
+
+
+def test_async_get_parameters_error_names_requested_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = make_client()
+    monkeypatch.setattr(
+        client,
+        "_build_outer_message",
+        lambda payload, encryption: json.dumps(payload),
+    )
+
+    async def request(
+        message: str,
+        encryption: str,
+        retries: int | None = None,
+    ) -> dict[str, object]:
+        return {}
+
+    monkeypatch.setattr(client, "_async_request", request)
+
+    with pytest.raises(
+        GreeVersatiClientError,
+        match=r"requested values for keys=\['SetTem', 'WdSpd'\]",
+    ):
+        asyncio.run(client._async_get_parameters(["SetTem", "WdSpd"]))
+
+
 def test_async_get_falls_back_to_compatible_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -313,6 +434,7 @@ def test_async_get_falls_back_to_compatible_payload(
 
 def test_async_get_does_not_repeat_retries_for_fallback_formats(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     client = make_client()
     retries_per_request: list[int | None] = []
@@ -332,10 +454,13 @@ def test_async_get_does_not_repeat_retries_for_fallback_formats(
 
     monkeypatch.setattr(client, "_async_request", request)
 
-    with pytest.raises(GreeVersatiClientError, match="did not include requested"):
+    with caplog.at_level(logging.WARNING), pytest.raises(
+        GreeVersatiClientError, match="no usable parameters"
+    ):
         asyncio.run(client.async_get(["Pow"]))
 
     assert retries_per_request == [0] * 8
+    assert "Skipping key Pow" in caplog.text
 
 
 def test_async_set_remembers_successful_payload(

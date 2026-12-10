@@ -93,7 +93,12 @@ class GreeVersatiProtocolClient:
                 remaining = [key for key in remaining if key not in pair]
 
         for key in remaining:
-            values.update(await self._async_get_single(key))
+            await self._async_update_single_value(key, values)
+
+        if not values:
+            raise GreeVersatiClientError(
+                "Device returned no usable parameters; treating poll as failed"
+            )
         return values
 
     async def _async_get_group_with_fallback(self, keys: list[str]) -> dict[str, Any]:
@@ -111,8 +116,19 @@ class GreeVersatiProtocolClient:
 
         missing_keys = [key for key in keys if key not in values]
         for key in missing_keys:
-            values.update(await self._async_get_single(key))
+            await self._async_update_single_value(key, values)
         return values
+
+    async def _async_update_single_value(
+        self,
+        key: str,
+        values: dict[str, Any],
+    ) -> None:
+        """Add one parameter to values, skipping keys the device will not return."""
+        try:
+            values.update(await self._async_get_single(key))
+        except GreeVersatiClientError as err:
+            _LOGGER.warning("Skipping key %s: %s", key, err)
 
     async def _async_get_single(self, key: str) -> dict[str, Any]:
         """Fetch one parameter using all supported protocol fallbacks."""
@@ -187,7 +203,7 @@ class GreeVersatiProtocolClient:
             raise last_error
 
         raise GreeVersatiClientError(
-            "Device response did not include requested values"
+            f"Device response did not include requested values for keys={keys}"
         )
 
     async def async_set(self, params: dict[str, Any]) -> None:
